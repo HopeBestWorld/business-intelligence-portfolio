@@ -1,0 +1,834 @@
+---
+title: "How close do Americans in urban areas live to a hospital?"
+subtitle: "In the typical U.S. urban area with data, about 1 in 8 residents lives within 0.62 miles of a mapped hospital. In the typical urban area outside the U.S., it’s about 1 in 3."
+author: "Hope Best"
+lang: en-US
+format:
+  html:
+    theme: cosmo
+    toc: false
+    embed-resources: true
+    fig-format: png
+    fig-width: 4
+    fig-height: 5
+    fig-dpi: 270
+execute:
+  echo: false
+  message: false
+  warning: false
+---
+
+```{css}
+main.content {
+  max-width: 42rem;
+  margin-inline: auto;
+}
+
+main.content p {
+  line-height: 1.6;
+}
+
+main.content img {
+  display: block;
+  width: 100%;
+  max-width: 400px;
+  height: auto;
+  margin-inline: auto;
+}
+
+main.content h1,
+main.content h2 {
+  text-wrap: balance;
+}
+
+main.content summary {
+  cursor: pointer;
+  padding-block: 0.5rem;
+}
+```
+
+```{r}
+#| label: setup
+#| include: false
+
+library(readr)
+library(dplyr)
+library(ggplot2)
+
+knitr::opts_chunk$set(
+  fig.width = 4,
+  fig.height = 5,
+  dpi = 270,
+  out.width = "100%",
+  fig.align = "center"
+)
+
+health_url <- paste0(
+  "https://raw.githubusercontent.com/rfordatascience/tidytuesday/",
+  "main/data/2026/2026-09-29/health.csv"
+)
+
+health <- read_csv(health_url, show_col_types = FALSE)
+
+cities <- health |>
+  transmute(
+    id = ID_UC_G0,
+    country = GC_CNT_GAD_2025,
+    income_group = GC_DEV_WIG_2025,
+    population = GC_POP_TOT_2025,
+    area_km2 = GC_UCA_KM2_2025,
+    hospitals = HL_FCL_HOS_2024,
+    near_population = HL_POP_HOS_2025,
+    near_pct = HL_SHP_HOS_2025
+  ) |>
+  filter(!is.na(country)) |>
+  mutate(
+    region = if_else(country == "United States", "U.S.", "Outside U.S.")
+  )
+
+stopifnot(!anyDuplicated(cities$id))
+
+observed <- cities |> filter(!is.na(near_pct))
+stopifnot(all(between(observed$near_pct, 0, 100)))
+
+pct <- function(x) sprintf("%.1f%%", x)
+num <- function(x) scales::comma(x, accuracy = 1)
+
+wrap <- function(text, width) {
+  paste(strwrap(text, width = width), collapse = "\n")
+}
+
+coverage <- cities |>
+  group_by(region) |>
+  summarise(total = n(), reported = sum(!is.na(near_pct)), .groups = "drop")
+
+typical <- observed |>
+  group_by(region) |>
+  summarise(value = median(near_pct), n_areas = n(), .groups = "drop") |>
+  arrange(match(region, c("U.S.", "Outside U.S.")))
+
+pooled <- observed |>
+  filter(!is.na(near_population), population > 0) |>
+  group_by(region) |>
+  summarise(
+    value = 100 * sum(near_population) / sum(population),
+    n_areas = n(),
+    .groups = "drop"
+  )
+
+us_coverage <- coverage |> filter(region == "U.S.")
+outside_coverage <- coverage |> filter(region == "Outside U.S.")
+us_typical <- typical |> filter(region == "U.S.")
+outside_typical <- typical |> filter(region == "Outside U.S.")
+us_pooled <- pooled |> filter(region == "U.S.")
+outside_pooled <- pooled |> filter(region == "Outside U.S.")
+
+supply_ranges <- observed |>
+  filter(!is.na(hospitals), population > 0) |>
+  mutate(
+    rate = 100000 * hospitals / population,
+    band = cut(
+      rate,
+      breaks = c(0, 1, 2, 4, Inf),
+      labels = c("Under 1", "1 to under 2", "2 to under 4", "4 or more"),
+      right = FALSE
+    )
+  ) |>
+  group_by(band, region) |>
+  summarise(value = median(near_pct), n_areas = n(), .groups = "drop")
+
+income_labels <- c(
+  "High income" = "High income",
+  "Upper Middle" = "Upper middle",
+  "Lower Middle" = "Lower middle",
+  "Low income" = "Low income"
+)
+
+international_income <- observed |>
+  filter(region == "Outside U.S.", !is.na(income_group)) |>
+  group_by(income_group) |>
+  summarise(value = median(near_pct), n_areas = n(), .groups = "drop")
+
+stopifnot(setequal(international_income$income_group, names(income_labels)))
+
+income_comparison <- bind_rows(
+  us_typical |> transmute(label = region, value, n_areas),
+  international_income |>
+    transmute(label = unname(income_labels[income_group]), value, n_areas)
+) |>
+  arrange(match(label, c("U.S.", unname(income_labels))))
+
+high_income <- income_comparison |> filter(label == "High income")
+
+high_income_countries <- cities |>
+  filter(region == "Outside U.S.", income_group == "High income") |>
+  group_by(country) |>
+  summarise(
+    total_areas = n(),
+    reported_areas = sum(!is.na(near_pct)),
+    median_near = median(near_pct, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+stopifnot(sum(high_income_countries$reported_areas) == high_income$n_areas)
+
+country_band <- function(value) {
+  cut(
+    value,
+    breaks = c(0, 15, 30, 45, Inf),
+    labels = c("Under 15%", "15 to <30%", "30 to <45%", "45% or more"),
+    right = FALSE
+  )
+}
+
+country_bands <- high_income_countries |>
+  filter(reported_areas > 0) |>
+  mutate(band = country_band(median_near)) |>
+  arrange(band, country)
+
+us_band <- as.character(country_band(us_typical$value))
+
+band_counts <- country_bands |>
+  count(band, name = "places", .drop = FALSE) |>
+  mutate(
+    same_as_us = as.character(band) == us_band,
+    label = if_else(
+      same_as_us,
+      paste0(as.character(band), "\n(U.S. range)"),
+      as.character(band)
+    )
+  )
+
+same_band_n <- band_counts$places[band_counts$same_as_us]
+reporting_n <- nrow(country_bands)
+missing_n <- sum(high_income_countries$reported_areas == 0)
+
+size_ranges <- observed |>
+  filter(income_group == "High income", population > 0) |>
+  mutate(
+    band = cut(
+      population,
+      breaks = c(0, 100000, 500000, 1000000, Inf),
+      labels = c(
+        "Under 100,000",
+        "100,000 to under 500,000",
+        "500,000 to under 1 million",
+        "1 million or more"
+      ),
+      right = FALSE
+    )
+  ) |>
+  group_by(band, region) |>
+  summarise(value = median(near_pct), n_areas = n(), .groups = "drop")
+
+density_order <- c("U.S.", "Other high-income", "Low-income")
+
+density_areas <- observed |>
+  filter(population > 0, area_km2 > 0) |>
+  mutate(
+    density = population / area_km2,
+    label = case_when(
+      region == "U.S." ~ "U.S.",
+      income_group == "High income" ~ "Other high-income",
+      income_group == "Low income" ~ "Low-income",
+      TRUE ~ NA_character_
+    )
+  ) |>
+  filter(!is.na(label))
+
+density_comparison <- density_areas |>
+  filter(density >= 2000, density < 4000) |>
+  group_by(label) |>
+  summarise(value = median(near_pct), n_areas = n(), .groups = "drop") |>
+  arrange(match(label, density_order))
+
+density_values <- setNames(density_comparison$value, density_comparison$label)
+density_counts <- setNames(density_comparison$n_areas, density_comparison$label)
+
+low_income_coverage <- cities |>
+  filter(income_group == "Low income") |>
+  summarise(total = n(), reported = sum(!is.na(near_pct)))
+
+blue <- "#00689D"
+gray <- "#53616B"
+light <- "#E0E5E8"
+ink <- "#17252D"
+
+story_theme <- theme_minimal(base_size = 12) +
+  theme(
+    panel.grid = element_blank(),
+    axis.title = element_blank(),
+    axis.ticks = element_blank(),
+    axis.text.x = element_blank(),
+    axis.text.y = element_text(colour = ink, size = 10),
+    legend.position = "none",
+    plot.title.position = "plot",
+    plot.caption.position = "plot",
+    plot.title = element_text(
+      face = "bold",
+      colour = ink,
+      size = 15,
+      hjust = 0,
+      lineheight = 1.04,
+      margin = margin(b = 6)
+    ),
+    plot.subtitle = element_text(
+      colour = ink,
+      size = 11,
+      hjust = 0,
+      lineheight = 1.06,
+      margin = margin(b = 8)
+    ),
+    plot.caption = element_text(
+      colour = gray,
+      size = 8.5,
+      hjust = 0,
+      lineheight = 1.08,
+      margin = margin(t = 7)
+    ),
+    plot.margin = margin(8, 9, 8, 6),
+    plot.background = element_rect(fill = "white", colour = NA)
+  )
+
+bar_chart <- function(data, title, subtitle, caption) {
+  plot_data <- data |>
+    mutate(label = factor(label, levels = rev(label)))
+
+  ggplot(plot_data, aes(value, label)) +
+    geom_col(aes(fill = label == "U.S."), width = 0.50) +
+    geom_text(
+      aes(label = pct(value)),
+      hjust = -0.15,
+      size = 3.8,
+      fontface = "bold",
+      colour = ink
+    ) +
+    scale_fill_manual(values = c("TRUE" = blue, "FALSE" = gray)) +
+    scale_x_continuous(
+      limits = c(0, 50),
+      expand = expansion(mult = c(0, 0))
+    ) +
+    labs(title = title, subtitle = subtitle, caption = wrap(caption, 49)) +
+    story_theme
+}
+
+paired_chart <- function(data, title, subtitle) {
+  plot_data <- data |>
+    mutate(
+      region = factor(region, levels = c("Outside U.S.", "U.S.")),
+      bar_label = sprintf("%s (%s areas)", pct(value), num(n_areas))
+    )
+
+  ggplot(plot_data, aes(value, region)) +
+    geom_col(aes(fill = region), width = 0.55) +
+    geom_text(
+      aes(label = bar_label),
+      hjust = -0.10,
+      size = 3.1,
+      colour = ink
+    ) +
+    facet_wrap(vars(band), ncol = 1) +
+    scale_fill_manual(values = c("U.S." = blue, "Outside U.S." = gray)) +
+    scale_x_continuous(
+      limits = c(0, 85),
+      expand = expansion(mult = c(0, 0))
+    ) +
+    labs(
+      title = title,
+      subtitle = subtitle,
+      caption = paste(
+        "Labels show the median and number of urban areas.",
+        "Source: European Commission JRC, via TidyTuesday.",
+        sep = "\n"
+      )
+    ) +
+    story_theme +
+    theme(
+      strip.text = element_text(
+        face = "bold",
+        colour = ink,
+        size = 10,
+        hjust = 0,
+        margin = margin(t = 3, b = 1)
+      ),
+      panel.spacing.y = grid::unit(0.3, "lines"),
+      axis.text.y = element_text(size = 9),
+      plot.subtitle = element_text(margin = margin(b = 4))
+    )
+}
+
+paired_alt <- function(data) {
+  paste(
+    sprintf(
+      "%s, %s: %s across %s urban areas.",
+      data$band,
+      data$region,
+      pct(data$value),
+      num(data$n_areas)
+    ),
+    collapse = " "
+  )
+}
+alt_typical <- sprintf(
+  paste(
+    "Two horizontal bars compare the median share of urban residents",
+    "living within 0.62 miles of a mapped hospital.",
+    "The top blue U.S. bar ends at %s. The gray bar below it, for areas",
+    "outside the U.S., stretches more than twice as far, to %s.",
+    "That is about one resident in eight in the typical reporting U.S.",
+    "area, compared with one in three elsewhere."
+  ),
+  pct(us_typical$value),
+  pct(outside_typical$value)
+)
+
+alt_pooled <- sprintf(
+  paste(
+    "Two 10-by-10 grids are stacked. Each square represents",
+    "one in 100 residents in the covered urban areas. Blue squares show",
+    "the share living within 0.62 miles of a mapped hospital.",
+    "In the top U.S. grid, blue fills the first row and half of the",
+    "second, or %s. In the lower grid for areas outside the U.S.,",
+    "blue fills three rows and extends into a fourth, or %s.",
+    "The gap persists when each resident counts equally."
+  ),
+  pct(us_pooled$value),
+  pct(outside_pooled$value)
+)
+
+alt_supply <- paste(
+  "Four stacked panels show urban areas with under 1, 1 to under 2,",
+  "2 to under 4, and 4 or more mapped hospitals per 100,000 residents.",
+  "Each panel pairs a blue U.S. bar above a gray bar for areas outside",
+  "the U.S. Longer bars mean a larger median share of residents lives",
+  "within 0.62 miles of a hospital. Both bars grow longer from the",
+  "first panel to the last, and the blue bar is shorter in every pair.",
+  "In the 2-to-under-4 panel, the labels read 10.7% across 123 U.S.",
+  "areas and 30.3% across 1,946 areas elsewhere."
+)
+
+alt_income <- sprintf(
+  paste(
+    "Five horizontal bars show the median share of residents living",
+    "within 0.62 miles of a mapped hospital. The blue U.S. bar at the",
+    "top is the shortest, at %s. The four gray bars below group urban",
+    "areas outside the U.S. by their country's income.",
+    "The bar for other high-income countries reaches %s, more than",
+    "twice the U.S. value. The lower-middle- and low-income bars",
+    "are nearly equal in length, both around 36%%."
+  ),
+  pct(us_typical$value),
+  pct(high_income$value)
+)
+
+alt_bands <- paste0(
+  "Four horizontal bars count high-income countries and territories ",
+  "outside the U.S. Each place is grouped by its median share of ",
+  "urban residents living within 0.62 miles of a mapped hospital. ",
+  "The bands run from lowest to highest down the chart. ",
+  paste(
+    sprintf("%s: %s places", band_counts$band, band_counts$places),
+    collapse = ". "
+  ),
+  ". The blue top bar marks the under-15% range that includes the ",
+  "U.S. median of ",
+  pct(us_typical$value),
+  ". Its length shows that ",
+  same_band_n,
+  " of ",
+  reporting_n,
+  " other reporting places fall in that same range."
+)
+
+alt_size <- paste(
+  "Four stacked panels compare high-income countries, moving from",
+  "urban areas with under 100,000 residents at the top to those with",
+  "one million or more at the bottom. Each panel pairs a blue U.S.",
+  "bar with a gray bar for areas in other high-income countries.",
+  "The blue bar is shorter in all four panels: a smaller median share",
+  "of residents lives within 0.62 miles of a mapped hospital.",
+  "For areas with 100,000 to under 500,000 residents, the bars end",
+  "at 11.7% in the U.S. and 27.3% in other high-income countries."
+)
+```
+
+I’m from Edison, New Jersey, and if you asked me where the nearest hospital was, I’d picture the trip from my front door. Knowing how many hospitals are in the area would still leave me wondering where they are relative to my home. How common is it for people in U.S. urban areas to have a hospital close by? And how does that compare with urban areas elsewhere?
+
+Imagine drawing a circle extending one kilometer, about 0.62 miles, from each mapped hospital. A resident who lives inside any of those circles counts once. Someone who lives across a highway from a hospital might still face a long trip to its entrance. The circle gives us a consistent way to measure nearby across thousands of places.
+
+## How common is a nearby hospital?
+
+```{r}
+#| label: fig-typical-area
+#| fig-alt: !expr alt_typical
+
+bar_chart(
+  typical |> transmute(label = region, value),
+  "About 1 in 8 lives nearby in\nthe typical U.S. urban area",
+  "In the typical area outside the U.S., about\n1 in 3 lives within 0.62 miles of a hospital.",
+  "Each urban area with proximity data counts once. Source: European Commission JRC, via TidyTuesday."
+)
+```
+
+In the typical U.S. urban area with data, `r pct(us_typical$value)` of residents live within that distance of a mapped hospital. Outside the U.S., the figure is `r pct(outside_typical$value)`. Here, typical means the middle urban area when places are lined up from the smallest share living nearby to the largest. A small city and a major metropolitan area each get one place in line.
+
+The dataset reports proximity for `r num(us_coverage$reported)` of `r num(us_coverage$total)` U.S. urban areas and `r num(outside_coverage$reported)` of `r num(outside_coverage$total)` areas outside the U.S. About half of the areas outside the U.S. lack a reported figure. Including those places could change the international median.
+
+## What changes when we count people?
+
+```{r}
+#| label: fig-pooled-residents
+#| fig-width: 4
+#| fig-height: 5
+#| fig-dpi: 270
+#| out-width: "100%"
+#| fig-alt: !expr alt_pooled
+
+# Put the region and percentage on separate lines so each facet
+# label fits within the width of its own 10-by-10 grid.
+panel_order <- c(
+  paste0("U.S.\n", pct(us_pooled$value)),
+  paste0("Outside U.S.\n", pct(outside_pooled$value))
+)
+
+grid_data <- tidyr::crossing(pooled, square = 0:99) |>
+  mutate(
+    column = square %% 10,
+    row = 9 - square %/% 10,
+    nearby = square < round(value),
+    panel = factor(
+      paste0(region, "\n", pct(value)),
+      levels = panel_order
+    )
+  )
+
+ggplot(grid_data, aes(column, row, fill = nearby)) +
+  geom_tile(width = 0.88, height = 0.88) +
+  facet_wrap(vars(panel), ncol = 1) +
+  coord_equal() +
+  scale_x_continuous(breaks = NULL) +
+  scale_y_continuous(breaks = NULL) +
+  scale_fill_manual(
+    values = c("TRUE" = blue, "FALSE" = light),
+    guide = "none"
+  ) +
+  labs(
+    title = "The gap holds when each\nresident counts equally",
+    subtitle = sprintf(
+      "Within 0.62 miles of a hospital:\nU.S.: %d in 100 residents\nOutside U.S.: %d in 100 residents",
+      round(us_pooled$value),
+      round(outside_pooled$value)
+    ),
+    caption = paste(
+      "Each dark square represents about 1 in 100",
+      "residents living within 0.62 miles of a hospital.",
+      "Source: European Commission JRC, via TidyTuesday.",
+      sep = "\n"
+    )
+  ) +
+  story_theme +
+  theme(
+    axis.text.x = element_blank(),
+    axis.text.y = element_blank(),
+    axis.ticks = element_blank(),
+    strip.text = element_text(
+      face = "bold",
+      colour = ink,
+      size = 10,
+      lineheight = 0.95,
+      margin = margin(b = 3)
+    ),
+    plot.title = element_text(size = 14, lineheight = 1.0),
+    plot.subtitle = element_text(
+      size = 10,
+      lineheight = 1.05,
+      margin = margin(b = 5)
+    ),
+    plot.caption = element_text(
+      size = 8,
+      hjust = 0,
+      lineheight = 1.05,
+      margin = margin(t = 5)
+    ),
+    panel.spacing.y = grid::unit(0.35, "lines"),
+    plot.margin = margin(t = 6, r = 8, b = 6, l = 6)
+  )
+```
+
+If you picked a resident at random from the covered population, you’d be more likely to pick someone from a city of five million than from a city of fifty thousand. This time, I added up all the residents living within the circles and divided by the total population of the same areas. The result is `r pct(us_pooled$value)` in the U.S. and `r pct(outside_pooled$value)` elsewhere.
+
+Both ways of counting give the same broad result. Could that difference reflect how many hospitals these places have?
+
+## Does the gap hold at similar levels of hospital supply?
+
+A city with three hospitals and 200,000 residents has 1.5 hospitals per 100,000 people. I grouped urban areas into four ranges using that rate. That lets us see whether the U.S. gap is concentrated among places with few hospitals.
+
+```{r}
+#| label: fig-supply-ranges
+#| fig-alt: !expr alt_supply
+
+paired_chart(
+  supply_ranges,
+  "The U.S. median is lower\nin every supply range",
+  paste(
+    "Share living within 0.62 miles of a hospital,",
+    "by mapped hospitals per 100,000 residents.",
+    sep = "\n"
+  )
+)
+```
+
+Take the 2 to under 4 hospitals per 100,000 range. Across 123 U.S. urban areas, the median share living nearby is 10.7%. Across 1,946 areas elsewhere, it is 30.3%. That comparison draws on many more places than the under-1 group, which contains just seven U.S. areas.
+
+As hospital supply rises, the median share living nearby rises on both sides. The U.S. median stays lower in all four ranges. What if we narrow the international comparison to countries that, like the U.S., are classified as high-income?
+
+## How does the U.S. compare with other high-income countries?
+
+```{r}
+#| label: fig-country-income
+#| fig-alt: !expr alt_income
+
+bar_chart(
+  income_comparison,
+  "The gap persists among\nhigh-income countries",
+  sprintf(
+    "The median is %s in U.S. areas and %s\nin areas in other high-income countries.",
+    pct(us_typical$value),
+    pct(high_income$value)
+  ),
+  "The four income groups exclude the U.S. Income describes each urban area's country. Source: JRC, via TidyTuesday."
+)
+```
+
+Across `r num(high_income$n_areas)` reporting urban areas in other high-income countries, the median share living near a hospital is `r pct(high_income$value)`. The U.S. median is `r pct(us_typical$value)`. Each urban area counts once, so a country with more reporting areas contributes more observations.
+
+Now this prompts the question of what might put more residents within a short distance of a hospital? Coverage matters here. Only `r num(low_income_coverage$reported)` of `r num(low_income_coverage$total)` urban areas in low-income countries report a proximity figure. Later, we’ll look at how closely people live together.
+
+## How many other high-income countries fall in the U.S. range?
+
+```{r}
+#| label: fig-country-bands
+#| fig-alt: !expr alt_bands
+
+ggplot(
+  band_counts,
+  aes(places, factor(label, levels = rev(band_counts$label)))
+) +
+  geom_col(aes(fill = same_as_us), width = 0.50) +
+  geom_text(
+    aes(label = places),
+    hjust = -0.3,
+    size = 4,
+    fontface = "bold",
+    colour = ink
+  ) +
+  scale_fill_manual(values = c("TRUE" = blue, "FALSE" = gray)) +
+  scale_x_continuous(
+    limits = c(0, max(band_counts$places) * 1.2),
+    expand = expansion(mult = c(0, 0))
+  ) +
+  labs(
+    title = sprintf(
+      "%d of %d places share\nthe U.S. proximity range",
+      same_band_n,
+      reporting_n
+    ),
+    subtitle = "Each bar counts other high-income countries\nand territories with reporting urban areas.",
+    caption = wrap(
+      "Ranges group places by their median urban share living within 0.62 miles of a mapped hospital. Source: JRC, via TidyTuesday.",
+      49
+    )
+  ) +
+  story_theme
+```
+
+Here each country or territory counts once. In the `r same_band_n` places sharing the U.S. range, fewer than 15% of residents in the typical reporting urban area live within 0.62 miles of a mapped hospital. Open the list for the exact medians. Where only one urban area reports, that area determines the country’s result.
+
+<details>
+<summary>See countries, territories, and reporting counts</summary>
+
+```{r}
+#| label: country-band-details
+#| results: asis
+
+for (band_name in levels(country_bands$band)) {
+  entries <- country_bands |> filter(as.character(band) == band_name)
+  cat("\n\n**", band_name, "**\n\n", sep = "")
+
+  if (nrow(entries) == 0) {
+    cat("No reporting places in this range.\n\n")
+  } else {
+    lines <- sprintf(
+      "- %s: %s (%s reporting urban %s)",
+      entries$country,
+      pct(entries$median_near),
+      num(entries$reported_areas),
+      ifelse(entries$reported_areas == 1, "area", "areas")
+    )
+    cat(paste(lines, collapse = "\n"), "\n\n")
+  }
+}
+```
+
+</details>
+
+`r if (missing_n > 0) sprintf("Another %d high-income countries or territories had no reported urban proximity value.", missing_n)`
+
+## Could population size explain the U.S. result?
+
+The U.S. has a large national population. But the median in the first chart is calculated one urban area at a time. A more direct question is whether we’re comparing small U.S. cities with much larger cities elsewhere. I kept the comparison within high-income countries and grouped urban areas by their own populations.
+
+```{r}
+#| label: fig-income-population
+#| fig-alt: !expr alt_size
+
+paired_chart(
+  size_ranges,
+  "The U.S. gap holds across\nall four population ranges",
+  paste(
+    "Among high-income countries, the U.S.",
+    "median share living nearby is lower at",
+    "each urban population size shown.",
+    sep = "\n"
+  )
+)
+```
+
+Among urban areas with 100,000 to under 500,000 residents, the median share living nearby is 11.7% across 137 U.S. areas and 27.3% across 493 areas in other high-income countries. The gap appears in the smaller and larger population groups, too.
+
+Two cities can each have 200,000 residents and look quite different from above. One might occupy half the land area of the other. That brings us to looking at density.
+
+## What happens where people live at similar densities?
+
+Two cities can have the same population and occupy very different amounts of land. Does the U.S. proximity gap still show up when we compare places where the same number of people live per square kilometer?
+
+```{r}
+#| label: prepare-all-density-ranges
+#| include: false
+
+density_bands <- density_areas |>
+  mutate(
+    band = cut(
+      density,
+      breaks = c(0, 2000, 4000, Inf),
+      labels = c("Under 2,000", "2,000 to under 4,000", "4,000 or more"),
+      right = FALSE,
+      include.lowest = TRUE
+    )
+  ) |>
+  group_by(band, label) |>
+  summarise(
+    value = median(near_pct),
+    n_areas = n(),
+    .groups = "drop"
+  ) |>
+  arrange(band, match(label, density_order)) |>
+  mutate(
+    area_word = if_else(n_areas == 1, "area", "areas"),
+    bar_label = sprintf("%s (%s %s)", pct(value), num(n_areas), area_word),
+    row_label = factor(label, levels = rev(density_order))
+  )
+
+alt_density_bands <- paste(
+  "Three stacked panels compare urban areas from lowest to highest",
+  "population density. Each panel has three horizontal bars: blue",
+  "for the U.S., then gray for other high-income countries and for",
+  "low-income countries. Longer bars mean a larger median share",
+  "of residents lives within 0.62 miles of a mapped hospital.",
+  "In the middle panel, covering 2,000 to under 4,000 residents per",
+  "square kilometer, the two gray bars line up at 24.5% and",
+  "26.3%. The blue U.S. bar reaches only 14.4%. The U.S. bar is",
+  "shorter than its high-income peer in every panel, although the",
+  "highest-density U.S. bar represents just one urban area."
+)
+```
+
+```{r}
+#| label: fig-density-comparison
+#| fig-width: 4
+#| fig-height: 5
+#| fig-dpi: 270
+#| out-width: "100%"
+#| fig-alt: !expr alt_density_bands
+
+ggplot(density_bands, aes(value, row_label)) +
+  geom_col(aes(fill = label == "U.S."), width = 0.55) +
+  geom_text(
+    aes(label = bar_label),
+    hjust = -0.1,
+    size = 3.1,
+    colour = ink
+  ) +
+  facet_wrap(vars(band), ncol = 1) +
+  scale_fill_manual(values = c("TRUE" = blue, "FALSE" = gray)) +
+  scale_y_discrete(
+    labels = c(
+      "U.S." = "U.S.",
+      "Other high-income" = "Other high-\nincome",
+      "Low-income" = "Low-income"
+    )
+  ) +
+  scale_x_continuous(
+    limits = c(0, 75),
+    expand = expansion(mult = c(0, 0))
+  ) +
+  labs(
+    title = "At similar density, the two\ninternational groups line\nup",
+    subtitle = paste(
+      "In the middle range, 26% live nearby in\nlow-income countries' urban areas and 25% in\nother high-income peers.",
+      "The U.S. figure is 14%.",
+      sep = "\n"
+    ),
+    caption = paste(
+      "Bars: median share within 0.62 miles of a hospital.",
+      "Counts: reporting urban areas in each group.",
+      "Source: European Commission JRC, via TidyTuesday.",
+      sep = "\n"
+    )
+  ) +
+  story_theme +
+  theme(
+    strip.text = element_text(
+      face = "bold",
+      colour = ink,
+      size = 10,
+      hjust = 0,
+      margin = margin(t = 3, b = 1)
+    ),
+    panel.spacing.y = grid::unit(0.35, "lines"),
+    axis.text.y = element_text(size = 9, lineheight = 0.9),
+    plot.subtitle = element_text(margin = margin(b = 4))
+  )
+```
+
+Start with the middle panel, 2,000 to under 4,000 residents per square kilometer. It has at least 30 reporting urban areas in each group. The median share living near a hospital is 14.4% across 142 U.S. areas, 24.5% across 771 areas in other high-income countries, and 26.3% across 30 areas in low-income countries. At this density, the two groups outside the U.S. are just 1.8 percentage points apart. The U.S. sits about 10 points below its high-income peers.
+
+The other panels show why the counts matter. In the lowest-density group, the 3.4% figure for low-income countries comes from only two urban areas. In the highest-density group, the 29.0% U.S. figure describes one urban area. The U.S. figure falls below its high-income peers in every panel, but the middle panel gives us the clearest comparison across all three groups.
+
+Could transportation help explain these differences? The chart shows how many people live within a short straight-line distance of a hospital. To learn whether people who live farther away can still get there quickly, we’d need travel times by car, public transit, or foot. To learn why hospitals were built in particular neighborhoods, we’d need evidence about those location decisions.
+
+## Could fewer hospitals still mean just as many beds?
+
+A 500-bed medical center and a 50-bed hospital each count as one hospital on the map. So far, we’ve looked at how close people live to a facility. What if the hospitals farther from home are large enough to care for more people?
+
+To compare hospital capacity across countries, I used data from the Organisation for Economic Co-operation and Development (OECD), an international organization that tracks health statistics across its member countries. Its 2025 report found that the U.S. had 28 staffed hospital beds per 10,000 residents, compared with an average of 42 across OECD countries. By that measure, the U.S. has about one-third fewer beds per person than the OECD benchmark.
+
+That tells us that the lower U.S. proximity figure sits alongside a lower national supply of beds per resident. Whether the hospitals serving a particular U.S. city are larger, or have a bed open when someone needs one, is a question for local hospital records.
+
+[Source: OECD, *Health at a Glance 2025*, United States country note](https://www.oecd.org/en/publications/health-at-a-glance-2025_15a55280-en/united-states_3517f35e-en.html)
+
+## How far is the hospital from your front door?
+
+Why do fewer U.S. urban residents live near a hospital? One clue is how much ground each city’s hospitals have to cover. Among urban areas that reported both hospital counts and proximity, the typical U.S. area had about 8 mapped hospitals per 39 square miles. The typical urban area in another high-income country had about 18 across the same amount of land.
+
+Picture drawing a circle just over half a mile around each hospital. With eight hospitals instead of eighteen, there are fewer places on the map where a circle can reach someone’s home. Where the hospitals sit matters, too. Three hospitals a few blocks apart may put the same neighborhood inside all three circles while leaving another neighborhood outside every one.
+
+That helps explain why the size of the U.S. population alone tells us so little about the trip from my front door in Edison. What matters is where homes and hospitals sit in relation to each other. And once I find the nearest hospital on a map, I’d want to know how far  I have to travel to reach its entrance.
+
+### About the data
+
+The European Commission’s Global Human Settlement Layer defines urban centres using population and settlement patterns. These mapped areas can extend beyond city boundaries. The story uses 2025 population, land-area, and hospital-proximity measures. Hospital supply uses 2024 mapped hospital counts per 100,000 residents in the estimated 2025 population. Reported zeros are retained. Each comparison includes only areas with the information needed for that calculation.
+
+The one-kilometer radius measures straight-line geographic proximity. The income labels describe countries. The OECD figures describe hospital beds per resident at the national level. Understanding whether a bed is available at a particular hospital, or how long it takes someone to reach that hospital, would require local data.
+
+[Data and documentation from the September 29, 2026 TidyTuesday release](https://github.com/rfordatascience/tidytuesday/tree/main/data/2026/2026-09-29)
